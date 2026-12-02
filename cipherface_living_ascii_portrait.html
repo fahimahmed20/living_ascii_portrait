@@ -55,9 +55,9 @@
             pointer-events: none;
         }
         .glass-panel {
-            background: rgba(14, 14, 16, 0.90);
-            backdrop-filter: blur(14px);
-            -webkit-backdrop-filter: blur(14px);
+            /* No backdrop-filter: the canvas behind animates every frame, so a blur
+               would be recomputed constantly (big GPU cost); a near-opaque fill looks the same */
+            background: rgba(14, 14, 16, 0.95);
             border: 1px solid rgba(255, 255, 255, 0.16);
         }
         input[type="range"] {
@@ -174,9 +174,9 @@
             <div class="space-y-1">
                 <div class="flex justify-between text-[11px]">
                     <span class="text-zinc-400 uppercase tracking-wider">Character Density</span>
-                    <span id="densityVal" class="text-white font-bold">200 cols</span>
+                    <span id="densityVal" class="text-white font-bold">240 cols</span>
                 </div>
-                <input id="densitySlider" type="range" min="90" max="280" step="10" value="200" class="w-full">
+                <input id="densitySlider" type="range" min="90" max="280" step="10" value="240" class="w-full">
             </div>
 
             <!-- Zoom Level Slider -->
@@ -275,7 +275,7 @@
     </div>
 
     <!-- Secret Message Decoder Modal -->
-    <div id="decoderModal" class="fixed inset-0 z-50 bg-black/80 backdrop-blur-md hidden items-center justify-center p-4">
+    <div id="decoderModal" class="fixed inset-0 z-50 bg-black/80 hidden items-center justify-center p-4">
         <div class="w-full max-w-md rounded-2xl glass-panel p-5 shadow-2xl space-y-4">
             <div class="flex items-center justify-between border-b border-white/10 pb-3">
                 <div>
@@ -334,7 +334,7 @@
         // Application State
         const state = {
             focusMode: 'subject',
-            columns: 200,
+            columns: 240,
             zoom: 1.0,
             brightness: 0.10,
             contrast: 1.25,
@@ -348,7 +348,10 @@
             personBox: null,       // person bounding box in source pixels {x, y, w, h}
             faceBox: null,         // largest detected face in source pixels {x, y, w, h}
             personFor: null,       // the source image the mask/box/face were computed for
-            grid: [],
+            lines: [],             // one string per grid row (glyphs, ' ' = blank)
+            cellLum: null,         // Float32Array per cell, final luminance
+            cellRgb: null,         // Uint8Array per cell (r,g,b), for True Color
+            gridCols: 0,           // columns of the built grid (state.columns may run ahead while a rebuild is queued)
             rows: 0,
             revealStartTime: 0,
             revealDuration: 2400,
@@ -361,8 +364,16 @@
         // Rendering caches
         const FONT_STACK = '"JetBrains Mono", monospace';
         const FONT_LOAD_SPEC = '700 12px "JetBrains Mono"';
+        const HAS_LETTER_SPACING = typeof CanvasRenderingContext2D !== 'undefined' &&
+            'letterSpacing' in CanvasRenderingContext2D.prototype;
         const glyphCache = { canvas: document.createElement('canvas'), key: '' };
         const glyphCtx = glyphCache.canvas.getContext('2d');
+        // Scratch layer for rows that are still scrambling during the reveal
+        const scrambleLayer = document.createElement('canvas');
+        const scrambleCtx = scrambleLayer.getContext('2d');
+        // One pixel per cell (+1 duplicated column/row for glyph overhang); tints a whole layer in one drawImage
+        const colorCanvas = document.createElement('canvas');
+        const colorCtx = colorCanvas.getContext('2d');
         let gridVersion = 0;      // bumps whenever glyphs or their colours change
         let needsRedraw = true;   // forces a frame even when nothing is animating
         let currentDpr = 1;
@@ -379,63 +390,126 @@
             }, duration);
         }
 
-        // Colour for one cell under the current tint mode (shared by live render + export)
-        function cellColor(cell) {
-            const intensity = Math.min(255, Math.round(55 + cell.lum * 200));
-            if (state.colorMode === 'matrix') {
-                return `rgb(${Math.round(intensity * 0.25)},${intensity},${Math.round(intensity * 0.45)})`;
-            }
+        // Colour for one cell under the current tint mode, written as RGBA into d at offset o
+        // (Uint8ClampedArray clamps and rounds for us)
+        function writeCellColor(d, o, lum, r, g, b) {
             if (state.colorMode === 'photo') {
-                const [pr, pg, pb] = cell.rgb;
-                const boost = 0.45 + cell.lum * 0.85;
-                return `rgb(${Math.min(255, Math.round(pr * boost))},${Math.min(255, Math.round(pg * boost))},${Math.min(255, Math.round(pb * boost))})`;
-            }
-            return `rgb(${intensity},${intensity},${intensity})`;
-        }
-
-        // Precompute colour strings once per grid/tint change instead of every frame
-        function refreshCellColors() {
-            for (const row of state.grid) {
-                for (const cell of row) {
-                    cell.color = cell.ch === ' ' ? null : cellColor(cell);
+                const boost = 0.45 + lum * 0.85;
+                d[o] = r * boost;
+                d[o + 1] = g * boost;
+                d[o + 2] = b * boost;
+            } else {
+                const intensity = Math.min(255, Math.round(55 + lum * 200));
+                if (state.colorMode === 'matrix') {
+                    d[o] = intensity * 0.25;
+                    d[o + 1] = intensity;
+                    d[o + 2] = intensity * 0.45;
+                } else {
+                    d[o] = d[o + 1] = d[o + 2] = intensity;
                 }
             }
+            d[o + 3] = 255;
+        }
+
+        // Per-cell colour map as a tiny canvas (one pixel per cell). Rebuilt on grid/tint change only.
+        function refreshCellColors() {
+            const cols = state.gridCols, rows = state.rows;
+            if (!state.cellLum || !rows || !cols) return;
+            const w = cols + 1, h = rows + 1; // last column/row duplicated so glyph overhang keeps its colour
+            if (colorCanvas.width !== w || colorCanvas.height !== h) {
+                colorCanvas.width = w;
+                colorCanvas.height = h;
+            }
+            const img = colorCtx.createImageData(w, h);
+            const d = img.data, lum = state.cellLum, rgb = state.cellRgb;
+            for (let y = 0; y < h; y++) {
+                const rowBase = (y < rows ? y : rows - 1) * cols;
+                for (let x = 0; x < w; x++) {
+                    const i = rowBase + (x < cols ? x : cols - 1);
+                    writeCellColor(d, (y * w + x) * 4, lum[i], rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+                }
+            }
+            colorCtx.putImageData(img, 0, 0);
             gridVersion++;
             needsRedraw = true;
         }
 
-        // Draw every non-blank glyph of the grid; ctx font/baseline must already be set
-        function drawGlyphs(c, cellW, cellH, offX, offY) {
-            let lastColor = null;
-            for (let y = 0; y < state.rows; y++) {
-                const rowData = state.grid[y];
-                const drawY = offY + y * cellH;
-                for (let x = 0; x < state.columns; x++) {
-                    const cell = rowData[x];
-                    if (!cell || cell.ch === ' ') continue;
-                    if (cell.color !== lastColor) {
-                        c.fillStyle = cell.color;
-                        lastColor = cell.color;
-                    }
-                    c.fillText(cell.ch, offX + x * cellW, drawY);
-                }
+        // Font + horizontal fit so every character advances exactly one cell; that lets a whole
+        // row be drawn with ONE fillText instead of one call per glyph. Returns the x-scale to use.
+        function setupRowText(g, cellW, fontSize) {
+            g.font = `700 ${fontSize.toFixed(2)}px ${FONT_STACK}`;
+            g.textBaseline = 'top';
+            g.fillStyle = '#ffffff';
+            if ('textRendering' in g) g.textRendering = 'optimizeSpeed'; // no programming ligatures (==, ::, ..)
+            if (HAS_LETTER_SPACING) g.letterSpacing = '0px';
+            const adv = g.measureText('0').width || cellW;
+            if (HAS_LETTER_SPACING) {
+                g.letterSpacing = `${(cellW - adv).toFixed(3)}px`;
+                return 1;
             }
+            return cellW / adv; // older browsers: squeeze/stretch the row instead
         }
 
-        // Rasterise the settled grid once; frames then just blit row bands from it
+        function fillRow(g, text, x, y, xScale) {
+            if (xScale === 1) {
+                g.fillText(text, x, y);
+                return;
+            }
+            g.save();
+            g.translate(x, y);
+            g.scale(xScale, 1);
+            g.fillText(text, 0, 0);
+            g.restore();
+        }
+
+        // Recolour white glyphs with each cell's colour (glyph alpha kept) in a single composite
+        function tintLayer(g, cellW, cellH, offX, offY) {
+            g.save();
+            g.globalCompositeOperation = 'source-in';
+            g.imageSmoothingEnabled = false;
+            g.drawImage(colorCanvas, offX, offY, colorCanvas.width * cellW, colorCanvas.height * cellH);
+            g.restore();
+        }
+
+        // Paint the whole grid as coloured glyphs onto a transparent layer (offX/offY in g's user space)
+        function paintGrid(g, cellW, cellH, fontSize, offX, offY) {
+            const xScale = setupRowText(g, cellW, fontSize);
+            const lines = state.lines;
+            for (let y = 0; y < lines.length; y++) {
+                if (lines[y].trim()) fillRow(g, lines[y], offX, offY + y * cellH, xScale);
+            }
+            tintLayer(g, cellW, cellH, offX, offY);
+        }
+
+        // Rasterise the grid once; frames then just blit row bands from it
         function ensureGlyphCache(cellW, cellH, fontSize, dpr) {
             const key = `${gridVersion}|${cellW.toFixed(4)}|${cellH.toFixed(4)}|${dpr}`;
             if (glyphCache.key === key) return;
             const gc = glyphCache.canvas;
-            gc.width = Math.max(1, Math.ceil(state.columns * cellW * dpr) + 2);
+            const w = Math.max(1, Math.ceil(state.gridCols * cellW * dpr) + 2);
             // extra space below last row for glyph overhang (font is slightly taller than the cell)
-            gc.height = Math.max(1, Math.ceil((state.rows + 0.25) * cellH * dpr) + 2);
+            const h = Math.max(1, Math.ceil((state.rows + 0.25) * cellH * dpr) + 2);
+            if (gc.width !== w || gc.height !== h) {
+                gc.width = w;
+                gc.height = h;
+            } else {
+                glyphCtx.setTransform(1, 0, 0, 1, 0, 0);
+                glyphCtx.clearRect(0, 0, w, h);
+            }
             glyphCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            glyphCtx.clearRect(0, 0, gc.width, gc.height);
-            glyphCtx.font = `700 ${fontSize.toFixed(2)}px ${FONT_STACK}`;
-            glyphCtx.textBaseline = 'top';
-            drawGlyphs(glyphCtx, cellW, cellH, 0, 0);
+            paintGrid(glyphCtx, cellW, cellH, fontSize, 0, 0);
             glyphCache.key = key;
+        }
+
+        // Coalesce rebuilds: slider/wheel events can fire many times per frame; build at most once per frame
+        let buildQueued = false;
+        function scheduleBuild() {
+            if (buildQueued) return;
+            buildQueued = true;
+            requestAnimationFrame(() => {
+                buildQueued = false;
+                buildAsciiGrid();
+            });
         }
 
         // ---------- Clean glyph ramp ----------
@@ -757,6 +831,74 @@
             return pCanvas;
         }
 
+        // x^gamma for x in [0,1], sampled at POW_LUT_N+1 points (error < 1/4096, far below one glyph step)
+        const POW_LUT_N = 4096;
+        function powLut(gamma) {
+            const lut = new Float32Array(POW_LUT_N + 1);
+            for (let k = 0; k <= POW_LUT_N; k++) lut[k] = Math.pow(k / POW_LUT_N, gamma);
+            return lut;
+        }
+        const POW_088 = powLut(0.88);
+
+        // Grid filters live at module level (not re-created inside every build) so the JIT keeps them hot.
+        // Separable box blur via running sums, O(N) for any radius (window shrinks at edges); radius 1 = 3x3
+        function blurPass(src, dst, r, len, count, stride, step) {
+            const first = Math.min(r, len - 1);
+            for (let line = 0; line < count; line++) {
+                const base = line * stride;
+                let s = 0, n = 0;
+                for (let k = 0; k <= first; k++) { s += src[base + k * step]; n++; }
+                for (let p = 0; p < len; p++) {
+                    dst[base + p * step] = s / n;
+                    const add = p + r + 1, drop = p - r;
+                    if (add < len) { s += src[base + add * step]; n++; }
+                    if (drop >= 0) { s -= src[base + drop * step]; n--; }
+                }
+            }
+        }
+        function boxBlurGrid(src, r, cols, rows) {
+            const N = cols * rows;
+            const tmp = new Float32Array(N);
+            const out = new Float32Array(N);
+            blurPass(src, tmp, r, cols, rows, cols, 1);   // horizontal
+            blurPass(tmp, out, r, rows, cols, 1, cols);   // vertical
+            return out;
+        }
+
+        // Edge-preserving 3x3 bilateral; range weight exp(-d²/2σ²) from a LUT on d² ∈ [0,1]
+        const BILATERAL_LUT_N = 2048;
+        function bilateralLut(sigma) {
+            const lut = new Float32Array(BILATERAL_LUT_N + 1);
+            for (let k = 0; k <= BILATERAL_LUT_N; k++) lut[k] = Math.exp(-(k / BILATERAL_LUT_N) / (2 * sigma * sigma));
+            return lut;
+        }
+        const BILATERAL_LUT = bilateralLut(0.07);
+        function bilateralGrid(src, lut, cols, rows) {
+            const out = new Float32Array(cols * rows);
+            for (let y = 0; y < rows; y++) {
+                for (let x = 0; x < cols; x++) {
+                    const i = y * cols + x;
+                    const c = src[i];
+                    let s = 0, wsum = 0;
+                    for (let dy = -1; dy <= 1; dy++) {
+                        const yy = y + dy;
+                        if (yy < 0 || yy >= rows) continue;
+                        for (let dx = -1; dx <= 1; dx++) {
+                            const xx = x + dx;
+                            if (xx < 0 || xx >= cols) continue;
+                            const v = src[yy * cols + xx];
+                            const d = v - c;
+                            const wt = (dx && dy ? 0.5 : 1) * lut[(d * d * BILATERAL_LUT_N) | 0];
+                            s += v * wt;
+                            wsum += wt;
+                        }
+                    }
+                    out[i] = s / wsum;
+                }
+            }
+            return out;
+        }
+
         // Build ASCII Character Grid from Current Image & Settings
         function buildAsciiGrid() {
             const img = state.sourceImage;
@@ -841,7 +983,7 @@
                 imgData = offCtx.getImageData(0, 0, cols, rows).data;
             }
             const rawLum = new Float32Array(cols * rows);
-            const colors = new Array(cols * rows);
+            const cellRgb = new Uint8Array(cols * rows * 3);
             const inverted = state.invertMode === 'inverted';
 
             for (let i = 0; i < cols * rows; i++) {
@@ -850,34 +992,16 @@
                 const g = imgData[idx + 1];
                 const b = imgData[idx + 2];
                 // Polarity applies to True Color too, not only to luminance
-                colors[i] = inverted ? [255 - r, 255 - g, 255 - b] : [r, g, b];
+                cellRgb[i * 3] = inverted ? 255 - r : r;
+                cellRgb[i * 3 + 1] = inverted ? 255 - g : g;
+                cellRgb[i * 3 + 2] = inverted ? 255 - b : b;
                 rawLum[i] = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
             }
 
             const N = cols * rows;
             const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 
-            // Separable box blur via running sums, O(N) for any radius (window shrinks at edges); radius 1 = 3x3
-            function blurPass(src, dst, r, len, count, stride, step) {
-                for (let line = 0; line < count; line++) {
-                    const base = line * stride;
-                    let s = 0, n = 0;
-                    for (let k = 0; k <= Math.min(r, len - 1); k++) { s += src[base + k * step]; n++; }
-                    for (let p = 0; p < len; p++) {
-                        dst[base + p * step] = s / n;
-                        const add = p + r + 1, drop = p - r;
-                        if (add < len) { s += src[base + add * step]; n++; }
-                        if (drop >= 0) { s -= src[base + drop * step]; n--; }
-                    }
-                }
-            }
-            function boxBlur(src, r) {
-                const tmp = new Float32Array(N);
-                const out = new Float32Array(N);
-                blurPass(src, tmp, r, cols, rows, cols, 1);   // horizontal
-                blurPass(tmp, out, r, rows, cols, 1, cols);   // vertical
-                return out;
-            }
+            const boxBlur = (src, r) => boxBlurGrid(src, r, cols, rows);
             const percentile = (sortedArr, p) => sortedArr.length
                 ? sortedArr[Math.min(sortedArr.length - 1, Math.floor(p * sortedArr.length))]
                 : 0;
@@ -952,7 +1076,8 @@
                     sizes.push(size);
                 }
                 if (sizes.length > 1) {
-                    const biggest = Math.max(...sizes);
+                    let biggest = 0;
+                    for (const s of sizes) if (s > biggest) biggest = s;
                     const keep = new Float32Array(NN);
                     for (let i = 0; i < NN; i++) if (label[i] !== -1 && sizes[label[i]] >= biggest * 0.25) keep[i] = 1;
                     // grow kept region 2 cells so its own soft edge survives
@@ -1051,44 +1176,17 @@
                 autoGamma = Math.min(0.88, Math.max(0.42, Math.log(0.42) / Math.log(midStretched)));
             }
 
+            // Gamma via lookup table (Math.pow per cell was a hot spot)
+            const gammaLut = powLut(autoGamma);
             const tonedRaw = new Float32Array(N);
             for (let i = 0; i < N; i++) {
                 const base = rawLum[i] + (smoothLum[i] - rawLum[i]) * denoiseAmt;
-                tonedRaw[i] = Math.pow(clamp01((base - blackPt) / span), autoGamma);
+                tonedRaw[i] = gammaLut[(clamp01((base - blackPt) / span) * POW_LUT_N + 0.5) | 0];
             }
 
             // 4b. Edge-preserving smoothing (2-pass 3x3 bilateral): flattens skin/fabric micro-texture
             //     so flat areas get one even glyph, while contours (eyes, jaw, collar) stay sharp
-            function bilateral(src, sigma) {
-                const out = new Float32Array(N);
-                // range weight exp(-d²/2σ²) via lookup table on d² ∈ [0,1] (values are 0..1)
-                const LUT_N = 2048;
-                const lut = new Float32Array(LUT_N + 1);
-                for (let k = 0; k <= LUT_N; k++) lut[k] = Math.exp(-(k / LUT_N) / (2 * sigma * sigma));
-                for (let y = 0; y < rows; y++) {
-                    for (let x = 0; x < cols; x++) {
-                        const i = y * cols + x;
-                        const c = src[i];
-                        let s = 0, wsum = 0;
-                        for (let dy = -1; dy <= 1; dy++) {
-                            const yy = y + dy;
-                            if (yy < 0 || yy >= rows) continue;
-                            for (let dx = -1; dx <= 1; dx++) {
-                                const xx = x + dx;
-                                if (xx < 0 || xx >= cols) continue;
-                                const v = src[yy * cols + xx];
-                                const d = v - c;
-                                const wt = (dx && dy ? 0.5 : 1) * lut[(d * d * LUT_N) | 0];
-                                s += v * wt;
-                                wsum += wt;
-                            }
-                        }
-                        out[i] = s / wsum;
-                    }
-                }
-                return out;
-            }
-            const toned = bilateral(bilateral(tonedRaw, 0.07), 0.07);
+            const toned = bilateralGrid(bilateralGrid(tonedRaw, BILATERAL_LUT, cols, rows), BILATERAL_LUT, cols, rows);
 
             // 5. Local contrast (large radius) recovers form lost in shadows / against bright backgrounds,
             //    then fine 3x3 sharpening, both applied after tone mapping and damped by noise
@@ -1138,7 +1236,7 @@
                 if (lum > 0.04) {
                     const highlightGuard = 1 - lum * 0.45;
                     lum = lum + state.brightness * lum * highlightGuard;
-                    lum = Math.pow(Math.max(0, Math.min(1, lum)), 0.88);
+                    lum = POW_088[(Math.max(0, Math.min(1, lum)) * POW_LUT_N + 0.5) | 0];
                 } else {
                     lum = 0;
                 }
@@ -1172,22 +1270,27 @@
                 }
             }
 
-            const grid = [];
+            const lines = new Array(rows);
+            const cellLum = new Float32Array(N);
             for (let y = 0; y < rows; y++) {
-                const rowArr = [];
+                let line = '';
                 for (let x = 0; x < cols; x++) {
                     const i = y * cols + x;
                     const lum = cleanLum[i];
                     if (lum < INK) {
-                        rowArr.push({ ch: ' ', lum: 0, rgb: colors[i] });
+                        line += ' ';
                     } else {
-                        rowArr.push({ ch: glyphFor(lum), lum, rgb: colors[i] });
+                        line += glyphFor(lum);
+                        cellLum[i] = lum;
                     }
                 }
-                grid.push(rowArr);
+                lines[y] = line;
             }
 
-            state.grid = grid;
+            state.lines = lines;
+            state.cellLum = cellLum;
+            state.cellRgb = cellRgb;
+            state.gridCols = cols;
             refreshCellColors();
         }
 
@@ -1214,8 +1317,8 @@
                 const h = canvas.clientHeight || window.innerHeight;
 
                 const rows = state.rows;
-                const cols = state.columns;
-                const hasGrid = rows > 0 && cols > 0 && state.grid.length === rows;
+                const cols = state.gridCols;
+                const hasGrid = rows > 0 && cols > 0 && state.lines.length === rows;
 
                 // Skip the frame entirely when nothing on screen can change
                 const pointerSettled =
@@ -1269,62 +1372,69 @@
                     const dpr = currentDpr;
                     const snap = (v) => Math.round(v * dpr) / dpr;
 
-                    if (progress >= 1) {
-                        // Settled: blit pre-rendered row bands (pixel-snapped, so no seams or blur)
-                        ensureGlyphCache(cellW, cellH, fontSize, dpr);
-                        const gc = glyphCache.canvas;
-                        const baseY = snap(originY);
-                        ctx.imageSmoothingEnabled = false;
-                        for (let y = 0; y < rows; y++) {
-                            const top = Math.round(y * cellH * dpr);
-                            const bottom = y === rows - 1 ? gc.height : Math.round((y + 1) * cellH * dpr);
-                            const bandH = bottom - top;
-                            if (bandH <= 0) continue;
-                            const drawY = baseY + top / dpr;
-                            if (drawY > h || drawY + bandH / dpr < 0) continue;
-                            const waveShiftX = state.lifeMotion ? Math.sin(t * 1.8 + y * 0.08) * 1.4 : 0;
-                            ctx.drawImage(gc, 0, top, gc.width, bandH, snap(originX + waveShiftX), drawY, gc.width / dpr, bandH / dpr);
+                    // Settled rows are blitted as pre-rendered bands (pixel-snapped, so no seams or blur).
+                    // While revealing, rows still scrambling are drawn as one string each onto a
+                    // scratch layer, tinted in a single composite, then blitted.
+                    ensureGlyphCache(cellW, cellH, fontSize, dpr);
+                    const gc = glyphCache.canvas;
+                    const baseY = snap(originY);
+                    const revealingNow = progress < 1;
+                    let xScale = 1;
+                    let scrambleRows = 0;
+                    const tick = Math.floor(now * 0.03);
+                    if (revealingNow) {
+                        if (scrambleLayer.width !== gc.width || scrambleLayer.height !== gc.height) {
+                            scrambleLayer.width = gc.width;
+                            scrambleLayer.height = gc.height;
+                        } else {
+                            scrambleCtx.setTransform(1, 0, 0, 1, 0, 0);
+                            scrambleCtx.clearRect(0, 0, scrambleLayer.width, scrambleLayer.height);
                         }
-                        ctx.imageSmoothingEnabled = true;
-                    } else {
-                    // Revealing: draw live glyphs so rows can scramble in
-                    ctx.font = `700 ${fontSize.toFixed(2)}px ${FONT_STACK}`;
-                    ctx.textBaseline = 'top';
-                    let lastColor = null;
+                        scrambleCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+                        xScale = setupRowText(scrambleCtx, cellW, fontSize);
+                    }
 
+                    ctx.imageSmoothingEnabled = false;
                     for (let y = 0; y < rows; y++) {
-                        const rowNorm = y / rows;
-                        const waveDelay = Math.sin((y / rows) * Math.PI * 3) * 0.03;
-                        const rowProgress = (progress - rowNorm * 0.82 - waveDelay) / 0.18;
-
-                        if (rowProgress <= 0) continue;
-
-                        const rowData = state.grid[y];
-                        const drawY = originY + y * cellH;
-
-                        if (drawY < -cellH || drawY > h + cellH) continue;
-
-                        for (let x = 0; x < cols; x++) {
-                            const cell = rowData[x];
-                            if (!cell || cell.ch === ' ') continue;
-
-                            const drawX = originX + x * cellW;
-                            if (drawX < -cellW || drawX > w + cellW) continue;
-
-                            let ch = cell.ch;
+                        if (revealingNow) {
+                            const rowNorm = y / rows;
+                            const waveDelay = Math.sin(rowNorm * Math.PI * 3) * 0.03;
+                            const rowProgress = (progress - rowNorm * 0.82 - waveDelay) / 0.18;
+                            if (rowProgress <= 0) continue;
                             if (rowProgress < 1) {
-                                const hash = ((x * 73 + y * 37 + Math.floor(now * 0.03)) % SCRAMBLE_CHARS.length);
-                                ch = SCRAMBLE_CHARS[Math.abs(hash)];
+                                const src = state.lines[y];
+                                let s = '';
+                                let inked = false;
+                                for (let x = 0; x < cols; x++) {
+                                    if (src[x] === ' ') {
+                                        s += ' ';
+                                    } else {
+                                        s += SCRAMBLE_CHARS[(x * 73 + y * 37 + tick) % SCRAMBLE_CHARS.length];
+                                        inked = true;
+                                    }
+                                }
+                                if (inked) {
+                                    fillRow(scrambleCtx, s, 0, y * cellH, xScale);
+                                    scrambleRows++;
+                                }
+                                continue;
                             }
-
-                            if (cell.color !== lastColor) {
-                                ctx.fillStyle = cell.color;
-                                lastColor = cell.color;
-                            }
-                            ctx.fillText(ch, drawX, drawY);
                         }
+                        const top = Math.round(y * cellH * dpr);
+                        const bottom = y === rows - 1 ? gc.height : Math.round((y + 1) * cellH * dpr);
+                        const bandH = bottom - top;
+                        if (bandH <= 0) continue;
+                        const drawY = baseY + top / dpr;
+                        if (drawY > h || drawY + bandH / dpr < 0) continue;
+                        const waveShiftX = state.lifeMotion ? Math.sin(t * 1.8 + y * 0.08) * 1.4 : 0;
+                        ctx.drawImage(gc, 0, top, gc.width, bandH, snap(originX + waveShiftX), drawY, gc.width / dpr, bandH / dpr);
                     }
+                    if (scrambleRows) {
+                        tintLayer(scrambleCtx, cellW, cellH, 0, 0);
+                        ctx.drawImage(scrambleLayer, 0, 0, scrambleLayer.width, scrambleLayer.height,
+                            snap(originX), baseY, scrambleLayer.width / dpr, scrambleLayer.height / dpr);
                     }
+                    ctx.imageSmoothingEnabled = true;
                 }
             } catch (err) {
                 console.error('Render error:', err);
@@ -1335,15 +1445,7 @@
 
         // Build Plain ASCII String (with optional Zero-Width Steganography)
         function generateAsciiText(secretMsg) {
-            let lines = [];
-            for (let y = 0; y < state.rows; y++) {
-                let line = '';
-                for (let x = 0; x < state.columns; x++) {
-                    line += state.grid[y][x].ch;
-                }
-                lines.push(line);
-            }
-            let output = lines.join('\n');
+            let output = state.lines.join('\n');
 
             if (secretMsg && secretMsg.trim().length > 0) {
                 const fullPayload = STEGO_MAGIC + secretMsg.trim();
@@ -1386,7 +1488,7 @@
         // Render High-Res Export PNG (with optional LSB Pixel Steganography)
         function createExportCanvas(secretMsg) {
             const expCanvas = document.createElement('canvas');
-            const cols = state.columns;
+            const cols = state.gridCols;
             const rows = state.rows;
             const cellW = 7;
             const cellH = 12;
@@ -1398,10 +1500,13 @@
 
             eCtx.fillStyle = '#000000';
             eCtx.fillRect(0, 0, expCanvas.width, expCanvas.height);
-            eCtx.font = `700 11px ${FONT_STACK}`;
-            eCtx.textBaseline = 'top';
 
-            drawGlyphs(eCtx, cellW, cellH, pad, pad);
+            // Glyphs go on their own transparent layer (the tint composite would wipe the black background)
+            const layer = document.createElement('canvas');
+            layer.width = expCanvas.width;
+            layer.height = expCanvas.height;
+            paintGrid(layer.getContext('2d'), cellW, cellH, 11, pad, pad);
+            eCtx.drawImage(layer, 0, 0);
 
             // Embed LSB message into RGB channels
             if (secretMsg && secretMsg.trim().length > 0) {
@@ -1727,13 +1832,13 @@
         document.getElementById('densitySlider').addEventListener('input', (e) => {
             state.columns = parseInt(e.target.value, 10);
             document.getElementById('densityVal').textContent = `${state.columns} cols`;
-            buildAsciiGrid();
+            scheduleBuild();
         });
 
         document.getElementById('zoomSlider').addEventListener('input', (e) => {
             state.zoom = parseFloat(e.target.value);
             document.getElementById('zoomVal').textContent = `${Math.round(state.zoom * 100)}%`;
-            buildAsciiGrid();
+            scheduleBuild();
         });
 
         canvas.addEventListener('wheel', (e) => {
@@ -1742,20 +1847,20 @@
             state.zoom = Math.max(0.7, Math.min(2.2, +(state.zoom + delta).toFixed(2)));
             document.getElementById('zoomSlider').value = state.zoom;
             document.getElementById('zoomVal').textContent = `${Math.round(state.zoom * 100)}%`;
-            buildAsciiGrid();
+            scheduleBuild();
         }, { passive: false });
 
         document.getElementById('brightnessSlider').addEventListener('input', (e) => {
             state.brightness = parseFloat(e.target.value);
             const pct = Math.round(state.brightness * 100);
             document.getElementById('brightnessVal').textContent = `${pct >= 0 ? '+' : ''}${pct}%`;
-            buildAsciiGrid();
+            scheduleBuild();
         });
 
         document.getElementById('contrastSlider').addEventListener('input', (e) => {
             state.contrast = parseFloat(e.target.value);
             document.getElementById('contrastVal').textContent = `${state.contrast.toFixed(2)}x`;
-            buildAsciiGrid();
+            scheduleBuild();
         });
 
         // Polarity / Invert Toggle
@@ -1884,7 +1989,7 @@
         // Reset All Settings
         document.getElementById('resetDefaultsBtn').addEventListener('click', () => {
             state.focusMode = 'subject';
-            state.columns = 200;
+            state.columns = 240;
             state.zoom = 1.0;
             state.brightness = 0.10;
             state.contrast = 1.25;
@@ -1892,8 +1997,8 @@
             state.colorMode = 'mono';
             state.lifeMotion = true;
 
-            document.getElementById('densitySlider').value = 200;
-            document.getElementById('densityVal').textContent = '200 cols';
+            document.getElementById('densitySlider').value = 240;
+            document.getElementById('densityVal').textContent = '240 cols';
             document.getElementById('zoomSlider').value = 1.0;
             document.getElementById('zoomVal').textContent = '100%';
             document.getElementById('brightnessSlider').value = 0.10;
@@ -1910,6 +2015,11 @@
             focusSceneBtn.className = 'py-1.5 px-2.5 rounded-xl bg-white/10 text-zinc-300 hover:bg-white/20 font-medium text-xs transition cursor-pointer';
 
             syncColorButtons();
+
+            // Also clear the hidden message and any decoder leftovers
+            document.getElementById('secretMessageInput').value = '';
+            document.getElementById('decodeAsciiTextarea').value = '';
+            showDecodeResult(null, 'Waiting for PNG or ASCII input...');
 
             buildAsciiGrid();
             state.revealStartTime = performance.now();
